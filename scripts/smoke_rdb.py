@@ -1,4 +1,5 @@
 import os
+import argparse
 from pathlib import Path
 import sys
 
@@ -16,8 +17,8 @@ from dataset.dataloader_video import BaseFeeder
 from fd_xmp_network import FDXMPModel
 
 
-def load_inputs():
-    with open(ROOT / "configs/fdxmp_rdb_split.yaml", encoding="utf-8") as source:
+def load_inputs(config_path):
+    with open(config_path, encoding="utf-8") as source:
         config = yaml.safe_load(source)
     with open(ROOT / "configs/phoenix14.yaml", encoding="utf-8") as source:
         dataset_info = yaml.safe_load(source)
@@ -157,7 +158,13 @@ def run_no_signer_model(config, gloss_dict, batch):
 def main():
     if not torch.cuda.is_available():
         raise RuntimeError("RDB smoke requires CUDA")
-    config, gloss_dict, batch = load_inputs()
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--config",
+        default="configs/fdxmp_rdb_split.yaml",
+    )
+    args = parser.parse_args()
+    config, gloss_dict, batch = load_inputs(args.config)
     signer_result = run_signer_model(config, gloss_dict, batch)
     no_signer_result = run_no_signer_model(config, gloss_dict, batch)
     print("RDB GPU smoke passed")

@@ -329,6 +329,99 @@ class CTCPrototypeHead(nn.Module):
             return prototype_logits.sum() * 0.0
         return per_frame[mask].mean()
 
+    def geometry_loss(
+        self,
+        features,
+        gamma,
+        confidence,
+        margin=0.2,
+        tail_priority=0.5,
+    ):
+        """Encourage head-to-tail prototype separation on CTC-aligned frames.
+
+        The loss uses normalized feature/prototype similarities, so it remains
+        compatible with both cosine and Gaussian prototype heads. It is an
+        auxiliary feature-space regularizer: it never changes the prototype
+        buffers directly and cannot bypass CTC supervision.
+        """
+        if features.ndim != 3:
+            raise ValueError("features must have shape [T,B,D]")
+        if gamma.shape != (
+            features.size(0),
+            features.size(1),
+            self.num_classes,
+        ):
+            raise ValueError("gamma must match features and num_classes")
+        if confidence.shape != features.shape[:2]:
+            raise ValueError("confidence must have shape [T,B]")
+        margin = float(margin)
+        tail_priority = float(tail_priority)
+        if not math.isfinite(margin) or margin < 0.0:
+            raise ValueError("margin must be finite and non-negative")
+        if not math.isfinite(tail_priority) or tail_priority < 0.0:
+            raise ValueError("tail_priority must be finite and non-negative")
+
+        valid = (self.support >= self.min_weight).reshape(-1)
+        valid[0] = False
+        if int(valid.sum().item()) < 2:
+            return features.sum() * 0.0
+        valid_gamma = gamma * valid.view(1, 1, -1).to(gamma.dtype)
+        mass = valid_gamma.sum(dim=-1)
+        frame_mask = (
+            (confidence >= self.confidence)
+            & (mass > 1e-8)
+            & torch.isfinite(features).all(dim=-1)
+        )
+        if not frame_mask.any():
+            return features.sum() * 0.0
+
+        normalized_features = F.normalize(features, dim=-1, eps=1e-6)
+        normalized_prototypes = F.normalize(
+            self.prototypes, dim=-1, eps=1e-6
+        )
+        similarity = torch.matmul(
+            normalized_features,
+            normalized_prototypes.t(),
+        )
+        normalized_gamma = valid_gamma / mass.clamp_min(1e-8).unsqueeze(-1)
+        true_similarity = (
+            normalized_gamma * similarity
+        ).sum(dim=-1)
+
+        top_class = valid_gamma.argmax(dim=-1)
+        class_ids = torch.arange(
+            self.num_classes, device=features.device
+        ).view(1, 1, -1)
+        negative_mask = (
+            valid.view(1, 1, -1)
+            & (class_ids != top_class.unsqueeze(-1))
+        )
+        negative_similarity = similarity.masked_fill(
+            ~negative_mask,
+            -2.0,
+        ).max(dim=-1).values
+        pair_margin = true_similarity - negative_similarity
+        shortfall = F.relu(margin - pair_margin)
+
+        # Rare prototypes receive slightly more geometry pressure, bounded by
+        # the configured tail priority. This avoids overwhelming low-support
+        # classes with unstable early prototypes.
+        support_signal = torch.zeros_like(self.support)
+        supported_support = self.support[valid].clamp_min(0.0)
+        if supported_support.numel() > 1:
+            log_support = supported_support.log1p()
+            support_signal[valid] = 1.0 - log_support / log_support.max().clamp_min(
+                1e-6
+            )
+        target_tail = (
+            normalized_gamma * support_signal.view(1, 1, -1)
+        ).sum(dim=-1)
+        frame_weight = confidence * (1.0 + tail_priority * target_tail)
+        weighted = shortfall * frame_weight
+        return weighted[frame_mask].sum() / frame_weight[frame_mask].sum().clamp_min(
+            1e-8
+        )
+
 
 def collect_batch_posteriors(
     logits, labels, label_lengths, feature_lengths=None, blank_id=0

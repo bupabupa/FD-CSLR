@@ -29,6 +29,8 @@ class RDB(nn.Module):
         reconstruction_mse_weight=1.0,
         reconstruction_cosine_weight=0.1,
         reconstruction_temperature=0.1,
+        tail_aware=False,
+        tail_strength=0.5,
     ):
         super().__init__()
         feature_dim = int(feature_dim)
@@ -60,6 +62,8 @@ class RDB(nn.Module):
         self.reconstruction_mse_weight = float(reconstruction_mse_weight)
         self.reconstruction_cosine_weight = float(reconstruction_cosine_weight)
         self.reconstruction_temperature = float(reconstruction_temperature)
+        self.tail_aware = bool(tail_aware)
+        self.tail_strength = float(tail_strength)
         if (
             not math.isfinite(self.style_separation_margin)
             or self.style_separation_margin < 0.0
@@ -87,6 +91,8 @@ class RDB(nn.Module):
             self.reconstruction_cosine_weight == 0.0
         ):
             raise ValueError("at least one reconstruction term must be non-zero")
+        if not math.isfinite(self.tail_strength) or self.tail_strength < 0.0:
+            raise ValueError("tail_strength must be finite and non-negative")
 
         input_dim = 3 * feature_dim + 2 * feature_dim + 2
         self.pointwise = nn.Conv1d(input_dim, hidden_size, kernel_size=1)
@@ -185,6 +191,29 @@ class RDB(nn.Module):
             prototypes[class_ids].to(features.dtype),
         )
         return content_mix, mass, active
+
+    def _tail_priority(self, gamma, support):
+        if not self.tail_aware:
+            return gamma.new_zeros(gamma.shape[:2])
+        support = support.reshape(-1).to(
+            device=gamma.device,
+            dtype=gamma.dtype,
+        ).clamp_min(0.0)
+        class_ids = torch.arange(
+            support.numel(), device=gamma.device
+        ) != self.blank_id
+        allowed = class_ids & (support >= self.min_prototype_support)
+        if int(allowed.sum().item()) < 2:
+            return gamma.new_zeros(gamma.shape[:2])
+        log_support = support[allowed].log1p()
+        tail = support.new_zeros(support.shape)
+        tail[allowed] = (
+            1.0 - log_support / log_support.max().clamp_min(1e-6)
+        ).clamp(0.0, 1.0)
+        mass = gamma.sum(dim=-1).clamp_min(1e-8)
+        return (
+            gamma * tail.view(1, 1, -1).to(gamma.dtype)
+        ).sum(dim=-1).div(mass).clamp(0.0, 1.0)
 
     def _temporal_residual(self, features, valid):
         channels_first = features.permute(1, 2, 0)
@@ -300,6 +329,8 @@ class RDB(nn.Module):
             valid,
         )
         temporal_residual = self._temporal_residual(features, valid)
+        tail_priority = self._tail_priority(gamma, support)
+        tail_weight = 1.0 + self.tail_strength * tail_priority
         if style is not None:
             expected_style_shape = (features.size(1), 2 * features.size(2))
             if style.shape != expected_style_shape:
@@ -320,6 +351,9 @@ class RDB(nn.Module):
                 )
 
         strength = self.strength()
+        effective_strength = (strength * tail_weight).clamp_max(
+            self.max_strength
+        )
         active_frames = active.unsqueeze(-1)
         residual = self._decode(
             features,
@@ -331,7 +365,7 @@ class RDB(nn.Module):
             valid,
         )
         delta = (
-            strength
+            effective_strength.unsqueeze(-1)
             * active_frames.to(residual.dtype)
             * residual
         )
@@ -363,7 +397,7 @@ class RDB(nn.Module):
                 valid,
             )
             counterfactual_delta = (
-                strength
+                effective_strength.unsqueeze(-1)
                 * active_frames.to(counterfactual_residual.dtype)
                 * counterfactual_residual
             )
@@ -395,6 +429,9 @@ class RDB(nn.Module):
             "active": active,
             "content_mass": mass,
             "strength": strength,
+            "effective_strength": effective_strength,
+            "tail_priority": tail_priority,
+            "tail_weight": tail_weight,
             "mean_shift": mean_shift,
             "style_shift": style_shift,
             "style_separation_loss": separation_loss,
@@ -406,6 +443,7 @@ class RDB(nn.Module):
         reconstructed,
         lengths=None,
         active=None,
+        frame_weights=None,
     ):
         if target.shape != reconstructed.shape or target.ndim != 3:
             raise ValueError("target and reconstructed must have shape [T,B,D]")
@@ -419,15 +457,28 @@ class RDB(nn.Module):
             if active.shape != valid.shape:
                 raise ValueError("active must have shape [T,B]")
             mask = mask & active.to(device=valid.device, dtype=torch.bool)
+        if frame_weights is not None:
+            if frame_weights.shape != valid.shape:
+                raise ValueError("frame_weights must have shape [T,B]")
+            if not torch.isfinite(frame_weights).all():
+                raise ValueError("frame_weights must be finite")
+            frame_weights = frame_weights.to(device=valid.device, dtype=target.dtype)
+            if (frame_weights < 0.0).any():
+                raise ValueError("frame_weights must be non-negative")
+        else:
+            frame_weights = torch.ones_like(valid, dtype=target.dtype)
         if not mask.any():
             zero = reconstructed.sum() * 0.0
             return {"loss": zero, "mse": zero, "cosine": zero}
 
         target = target.detach()
-        frame_mask = mask.unsqueeze(-1)
         squared_error = (reconstructed - target).square()
-        mse = squared_error[frame_mask.expand_as(squared_error)].mean()
-        cosine = (
+        weights = frame_weights * mask.to(frame_weights.dtype)
+        weight_sum = weights.sum().clamp_min(1e-8)
+        mse = (
+            squared_error * weights.unsqueeze(-1)
+        ).sum() / (weight_sum * target.size(-1))
+        cosine_values = (
             (
                 1.0
                 - F.cosine_similarity(
@@ -439,7 +490,9 @@ class RDB(nn.Module):
             ).clamp_min(0.0)
             / self.reconstruction_temperature
         )
-        cosine = cosine.mean()
+        cosine = (
+            cosine_values * weights[mask]
+        ).sum() / weight_sum
         loss = (
             self.reconstruction_mse_weight * mse
             + self.reconstruction_cosine_weight * cosine

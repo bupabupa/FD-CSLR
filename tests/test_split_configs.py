@@ -26,6 +26,7 @@ STRICT_CONFIGS = {
     ROOT / "configs" / "fdxmp_semantic_text_split.yaml",
     ROOT / "configs" / "fdxmp_no_signer_split.yaml",
     ROOT / "configs" / "fdxmp_pseudo_signer_split.yaml",
+    ROOT / "configs" / "fdxmp_ta_rdb_split.yaml",
 }
 CONFIGS = STRICT_CONFIGS | {ROOT / "configs" / "fdxmp_proto.yaml"}
 VAC_CTC_CONFIG = ROOT / "configs" / "vac_ctc_split.yaml"
@@ -35,6 +36,7 @@ SUPPORTED_LOSSES = {
     "ConvCTC",
     "Dist",
     "ProtoAlign",
+    "ProtoGeom",
     "TextAlign",
     "SignerReg",
     "SignerCE",

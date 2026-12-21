@@ -6,9 +6,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from modules.calibration import FDGCCalibrator, MultiChannelCalibrator
+from modules.dynamic_cost import DynamicCostWeights
 from modules.prototype import CTCPrototypeHead, collect_batch_posteriors
 from modules.prototype_recombination import PrototypeRecombination
 from modules.rdb import RDB
+from modules.tail_calibration import TailCTCAdjuster
 from modules.text_prototype import TextPrototypeHead
 from modules.weighted_ctc import class_weights_from_prior
 from slr_network import SLRModel
@@ -104,8 +106,19 @@ class FDXMPModel(SLRModel):
         proto_mode="cosine",
         proto_variance_shrinkage=0.1,
         proto_variance_floor=1e-4,
+        proto_geometry_enabled=False,
+        proto_geometry_margin=0.2,
+        proto_geometry_tail_priority=0.5,
+        proto_geometry_warmup_epochs=5,
         class_prior_path=None,
         prior_tau=0.0,
+        tail_calibration_enabled=False,
+        tail_calibration_tau=0.0,
+        dynamic_cost_enabled=False,
+        dynamic_cost_momentum=0.9,
+        dynamic_cost_strength=0.5,
+        dynamic_cost_max_weight=3.0,
+        dynamic_cost_confidence=0.05,
         fdgc_enabled=False,
         fdgc_tau_max=2.0,
         fdgc_delta_max=0.5,
@@ -156,6 +169,8 @@ class FDXMPModel(SLRModel):
         rdb_recon_temperature=0.1,
         rdb_style_separation_margin=1e-4,
         rdb_style_separation_weight=1.0,
+        rdb_tail_aware=False,
+        rdb_tail_strength=0.5,
     ):
         active_losses = {
             str(name)
@@ -169,6 +184,7 @@ class FDXMPModel(SLRModel):
             "RDBCTC": rdb_enabled,
             "RDBStyle": rdb_enabled,
             "ProtoAlign": proto_enabled,
+            "ProtoGeom": proto_enabled and proto_geometry_enabled,
             "TextAlign": text_proto_enabled,
         }
         for loss_name, enabled in module_requirements.items():
@@ -196,6 +212,35 @@ class FDXMPModel(SLRModel):
             raise ValueError("RDB requires visual prototypes")
         if text_proto_enabled and not proto_enabled:
             raise ValueError("text prototype alignment requires visual prototypes")
+        if proto_geometry_enabled and not proto_enabled:
+            raise ValueError("prototype geometry requires visual prototypes")
+        if proto_geometry_enabled and "ProtoGeom" not in active_losses:
+            raise ValueError(
+                "proto_geometry_enabled requires a non-zero ProtoGeom loss"
+            )
+        if tail_calibration_enabled and class_prior_path is None:
+            raise ValueError(
+                "tail_calibration_enabled requires class_prior_path"
+            )
+        if tail_calibration_enabled:
+            tail_calibration_tau = float(tail_calibration_tau)
+            if (
+                not math.isfinite(tail_calibration_tau)
+                or tail_calibration_tau < 0.0
+            ):
+                raise ValueError(
+                    "tail_calibration_tau must be finite and non-negative"
+                )
+        if dynamic_cost_enabled and not weighted_ctc_enabled:
+            raise ValueError(
+                "dynamic_cost_enabled requires weighted_ctc_enabled"
+            )
+        if dynamic_cost_enabled and class_prior_path is None:
+            raise ValueError(
+                "dynamic_cost_enabled requires class_prior_path"
+            )
+        if rdb_tail_aware and not rdb_enabled:
+            raise ValueError("rdb_tail_aware requires rdb_enabled")
         if weighted_ctc_enabled and "WeightedCTC" not in active_losses:
             raise ValueError(
                 "weighted_ctc_enabled requires a non-zero WeightedCTC loss"
@@ -366,6 +411,8 @@ class FDXMPModel(SLRModel):
                 reconstruction_mse_weight=rdb_recon_mse_weight,
                 reconstruction_cosine_weight=rdb_recon_cosine_weight,
                 reconstruction_temperature=rdb_recon_temperature,
+                tail_aware=rdb_tail_aware,
+                tail_strength=rdb_tail_strength,
             )
             if self.rdb_enabled
             else None
@@ -418,9 +465,35 @@ class FDXMPModel(SLRModel):
         )
         self.prototype_align_weight = float(proto_align_weight)
         self.proto_align_warmup_epochs = int(proto_align_warmup_epochs)
+        self.proto_geometry_enabled = bool(proto_geometry_enabled)
+        self.proto_geometry_margin = float(proto_geometry_margin)
+        self.proto_geometry_tail_priority = float(
+            proto_geometry_tail_priority
+        )
+        self.proto_geometry_warmup_epochs = int(
+            proto_geometry_warmup_epochs
+        )
         self.text_align_warmup_epochs = int(text_align_warmup_epochs)
         if self.proto_align_warmup_epochs < 0:
             raise ValueError("proto_align_warmup_epochs must be non-negative")
+        if (
+            not math.isfinite(self.proto_geometry_margin)
+            or self.proto_geometry_margin < 0.0
+        ):
+            raise ValueError(
+                "proto_geometry_margin must be finite and non-negative"
+            )
+        if (
+            not math.isfinite(self.proto_geometry_tail_priority)
+            or self.proto_geometry_tail_priority < 0.0
+        ):
+            raise ValueError(
+                "proto_geometry_tail_priority must be finite and non-negative"
+            )
+        if self.proto_geometry_warmup_epochs < 0:
+            raise ValueError(
+                "proto_geometry_warmup_epochs must be non-negative"
+            )
         if self.text_align_warmup_epochs < 0:
             raise ValueError("text_align_warmup_epochs must be non-negative")
         # None preserves the legacy fixed-weight behavior until a trainer sets an epoch.
@@ -433,6 +506,12 @@ class FDXMPModel(SLRModel):
             self.register_buffer("class_log_prior", torch.from_numpy(np.log(prior)))
         else:
             self.register_buffer("class_log_prior", torch.zeros(num_classes))
+        self.tail_calibration_enabled = bool(tail_calibration_enabled)
+        self.tail_calibration_tau = float(tail_calibration_tau)
+        self.tail_calibrator = TailCTCAdjuster(
+            num_classes=num_classes,
+            blank_id=0,
+        )
         self.weighted_ctc_enabled = bool(weighted_ctc_enabled)
         if self.weighted_ctc_enabled:
             if class_prior_path is None:
@@ -451,6 +530,17 @@ class FDXMPModel(SLRModel):
             self.register_buffer(
                 "ctc_class_weights",
                 torch.ones(num_classes),
+            )
+        self.dynamic_cost_enabled = bool(dynamic_cost_enabled)
+        self.dynamic_cost = None
+        if self.dynamic_cost_enabled:
+            self.dynamic_cost = DynamicCostWeights(
+                base_weights=self.ctc_class_weights,
+                momentum=dynamic_cost_momentum,
+                strength=dynamic_cost_strength,
+                max_weight=dynamic_cost_max_weight,
+                blank_id=0,
+                confidence_threshold=dynamic_cost_confidence,
             )
         self.fdgc_enabled = bool(fdgc_enabled)
         self.fdgc = (
@@ -503,6 +593,8 @@ class FDXMPModel(SLRModel):
             return 1.0
         if loss_name == "ProtoAlign":
             warmup_epochs = self.proto_align_warmup_epochs
+        elif loss_name == "ProtoGeom":
+            warmup_epochs = self.proto_geometry_warmup_epochs
         elif loss_name == "TextAlign":
             warmup_epochs = self.text_align_warmup_epochs
         elif loss_name == "RDBRecon":
@@ -748,6 +840,15 @@ class FDXMPModel(SLRModel):
         gamma = None
         confidence = None
         proto_align_loss = base_logits.sum() * 0.0
+        proto_geometry_loss = base_logits.sum() * 0.0
+        dynamic_ctc_weights = None
+        dynamic_cost_max = None
+        dynamic_cost_mean = None
+        if self.dynamic_cost is not None:
+            dynamic_diagnostics = self.dynamic_cost.diagnostics()
+            dynamic_ctc_weights = dynamic_diagnostics["weights"]
+            dynamic_cost_max = dynamic_diagnostics["max"]
+            dynamic_cost_mean = dynamic_diagnostics["mean"]
         if self.training and label is not None and label_lgt is not None:
             gamma, confidence = collect_batch_posteriors(
                 base_logits,
@@ -793,6 +894,12 @@ class FDXMPModel(SLRModel):
                         occurrence_classes,
                         occurrence_signers,
                     )
+        if self.dynamic_cost is not None and gamma is not None:
+            self.dynamic_cost.update(base_logits, gamma, confidence)
+            dynamic_diagnostics = self.dynamic_cost.diagnostics()
+            dynamic_ctc_weights = dynamic_diagnostics["weights"]
+            dynamic_cost_max = dynamic_diagnostics["max"]
+            dynamic_cost_mean = dynamic_diagnostics["mean"]
 
         prototype_logits = None
         gate = None
@@ -815,6 +922,8 @@ class FDXMPModel(SLRModel):
         rdb_active_fraction = None
         rdb_mean_shift = None
         rdb_style_shift = None
+        rdb_tail_priority = None
+        rdb_effective_strength = None
         if self.rdb is not None and gamma is not None:
             style = None
             counterfactual_style = None
@@ -849,6 +958,11 @@ class FDXMPModel(SLRModel):
                 rdb_features,
                 lengths=feat_len,
                 active=rdb_output["active"],
+                frame_weights=(
+                    rdb_output["tail_weight"]
+                    if self.rdb.tail_aware
+                    else None
+                ),
             )
             rdb_recon_loss = reconstruction["loss"]
             rdb_recon_mse = reconstruction["mse"]
@@ -857,6 +971,8 @@ class FDXMPModel(SLRModel):
                 "style_separation_loss"
             ]
             rdb_strength = rdb_output["strength"]
+            rdb_tail_priority = rdb_output["tail_priority"]
+            rdb_effective_strength = rdb_output["effective_strength"]
             rdb_active_fraction = rdb_output["active"].to(
                 conditioned_features.dtype
             ).mean()
@@ -905,6 +1021,14 @@ class FDXMPModel(SLRModel):
             proto_align_loss = self.prototype_head.alignment_loss(
                 prototype_logits, gamma, confidence
             )
+            if self.proto_geometry_enabled:
+                proto_geometry_loss = self.prototype_head.geometry_loss(
+                    conditioned_features,
+                    gamma,
+                    confidence,
+                    margin=self.proto_geometry_margin,
+                    tail_priority=self.proto_geometry_tail_priority,
+                )
             if self.text_prototype_head is not None:
                 text_align_loss = self.text_prototype_head.alignment_loss(
                     text_logits,
@@ -918,6 +1042,7 @@ class FDXMPModel(SLRModel):
         multichannel_temperatures = None
         multichannel_weights = None
         sequence_log_probs = None
+        tail_calibration_bias = None
         if self.multichannel_calibrator is not None:
             multichannel_output = self.multichannel_calibrator(
                 self._prior_adjusted_logits(base_logits),
@@ -929,6 +1054,19 @@ class FDXMPModel(SLRModel):
             multichannel_probabilities = multichannel_output["probabilities"]
             multichannel_temperatures = multichannel_output["temperatures"]
             multichannel_weights = multichannel_output["weights"]
+        if self.tail_calibration_enabled:
+            tail_calibration_output = self.tail_calibrator(
+                fused_logits,
+                self.class_log_prior,
+                self.tail_calibration_tau,
+                input_is_log_probs=(
+                    self.multichannel_calibrator is not None
+                ),
+            )
+            fused_logits = tail_calibration_output["logits"]
+            tail_calibration_bias = tail_calibration_output["bias"]
+            if self.multichannel_calibrator is not None:
+                sequence_log_probs = fused_logits
 
         recognized_sents = None
         conv_sents = None
@@ -1001,6 +1139,8 @@ class FDXMPModel(SLRModel):
             "rdb_recon_cosine": rdb_recon_cosine,
             "rdb_style_separation_loss": rdb_style_separation_loss,
             "rdb_strength": rdb_strength,
+            "rdb_tail_priority": rdb_tail_priority,
+            "rdb_effective_strength": rdb_effective_strength,
             "rdb_active_fraction": rdb_active_fraction,
             "rdb_mean_shift": rdb_mean_shift,
             "rdb_style_shift": rdb_style_shift,
@@ -1023,7 +1163,12 @@ class FDXMPModel(SLRModel):
             "signer_inv_coverage": signer_inv_coverage,
             "signer_orthogonal_loss": signer_orthogonal_loss,
             "proto_align_loss": proto_align_loss,
+            "proto_geometry_loss": proto_geometry_loss,
             "text_align_loss": text_align_loss,
+            "dynamic_ctc_weights": dynamic_ctc_weights,
+            "dynamic_cost_max": dynamic_cost_max,
+            "dynamic_cost_mean": dynamic_cost_mean,
+            "tail_calibration_bias": tail_calibration_bias,
             "fdgc_logits": fdgc_logits,
             "fdgc_log_probs": fdgc_log_probs,
             "fdgc_tau": fdgc_tau,
@@ -1055,13 +1200,19 @@ class FDXMPModel(SLRModel):
                     "ConvCTC",
                 )
             elif name == "WeightedCTC":
+                class_weights = ret_dict.get(
+                    "dynamic_ctc_weights",
+                    self.ctc_class_weights,
+                )
+                if class_weights is None:
+                    class_weights = self.ctc_class_weights
                 loss = loss + weight * self._ctc_branch_loss(
                     ret_dict["base_logits"],
                     label,
                     ret_dict["feat_len"],
                     label_lgt,
                     "WeightedCTC",
-                    class_weights=self.ctc_class_weights,
+                    class_weights=class_weights,
                 )
             elif name == "Dist":
                 if ret_dict.get("sequence_log_probs") is None:
@@ -1081,6 +1232,9 @@ class FDXMPModel(SLRModel):
             elif name == "ProtoAlign":
                 scale = self._alignment_warmup_factor(name)
                 loss = loss + weight * scale * ret_dict["proto_align_loss"]
+            elif name == "ProtoGeom":
+                scale = self._alignment_warmup_factor(name)
+                loss = loss + weight * scale * ret_dict["proto_geometry_loss"]
             elif name == "TextAlign":
                 scale = self._alignment_warmup_factor(name)
                 loss = loss + weight * scale * ret_dict["text_align_loss"]

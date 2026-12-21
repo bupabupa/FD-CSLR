@@ -122,6 +122,13 @@ def seq_train(
         raise ValueError("grad_clip_norm must be non-negative")
     loss_value = []
     signer_inv_coverage_value = []
+    auxiliary_values = {}
+    auxiliary_names = (
+        "proto_geometry_loss",
+        "rdb_active_fraction",
+        "rdb_mean_shift",
+        "dynamic_cost_max",
+    )
     ctc_valid_counts = {}
     ctc_total_counts = {}
     clr = [group['lr'] for group in optimizer.optimizer.param_groups]
@@ -138,6 +145,12 @@ def seq_train(
             model_kwargs["signer_ids"] = device.data_to_device(data[4])
         ret_dict = model(vid, vid_lgt, **model_kwargs)
         loss = model.criterion_calculation(ret_dict, label, label_lgt)
+        for metric_name in auxiliary_names:
+            metric_value = ret_dict.get(metric_name)
+            if torch.is_tensor(metric_value) and metric_value.numel() == 1:
+                auxiliary_values.setdefault(metric_name, []).append(
+                    float(metric_value.detach().item())
+                )
         for branch_name, validity in getattr(
             model,
             "last_ctc_validity",
@@ -249,6 +262,13 @@ def seq_train(
                 message += "  CTC_valid[{}]".format(
                     ", ".join(valid_summary)
                 )
+            for metric_name in auxiliary_names:
+                values = auxiliary_values.get(metric_name)
+                if values:
+                    message += "  {}:{:.4f}".format(
+                        metric_name,
+                        values[-1],
+                    )
             recoder.print_log(message)
     optimizer.scheduler.step()
     recoder.print_log('\tMean training loss: {:.10f}.'.format(np.mean(loss_value)))
@@ -258,6 +278,15 @@ def seq_train(
                 np.mean(signer_inv_coverage_value)
             )
         )
+    for metric_name in auxiliary_names:
+        values = auxiliary_values.get(metric_name)
+        if values:
+            recoder.print_log(
+                '\tMean {}: {:.6f}.'.format(
+                    metric_name,
+                    np.mean(values),
+                )
+            )
     return loss_value
 
 
