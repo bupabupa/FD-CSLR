@@ -128,6 +128,9 @@ def seq_train(
         "rdb_active_fraction",
         "rdb_mean_shift",
         "dynamic_cost_max",
+        "retrieval_alignment_loss",
+        "text_alignment_loss",
+        "retrieval_regularization",
     )
     ctc_valid_counts = {}
     ctc_total_counts = {}

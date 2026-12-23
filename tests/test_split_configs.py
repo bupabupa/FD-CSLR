@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from fd_xmp_network import FDXMPModel
+from retrieval_network import RetrievalCSLRModel
 from utils import get_parser
 
 
@@ -27,6 +28,7 @@ STRICT_CONFIGS = {
     ROOT / "configs" / "fdxmp_no_signer_split.yaml",
     ROOT / "configs" / "fdxmp_pseudo_signer_split.yaml",
     ROOT / "configs" / "fdxmp_ta_rdb_split.yaml",
+    ROOT / "configs" / "retrieval_cslr_split.yaml",
 }
 CONFIGS = STRICT_CONFIGS | {ROOT / "configs" / "fdxmp_proto.yaml"}
 VAC_CTC_CONFIG = ROOT / "configs" / "vac_ctc_split.yaml"
@@ -37,6 +39,8 @@ SUPPORTED_LOSSES = {
     "Dist",
     "ProtoAlign",
     "ProtoGeom",
+    "RetrievalAlign",
+    "RetrievalReg",
     "TextAlign",
     "SignerReg",
     "SignerCE",
@@ -52,9 +56,6 @@ SUPPORTED_LOSSES = {
 
 
 def test_split_configs_match_parser():
-    model_parameters = set(
-        inspect.signature(FDXMPModel.__init__).parameters
-    )
     for config_path in CONFIGS:
         parser = get_parser()
         initial = parser.parse_args(["--config", str(config_path)])
@@ -77,6 +78,14 @@ def test_split_configs_match_parser():
         assert args.evaluate_tool == "sclite"
         assert args.decode_mode == "beam"
         assert args.optimizer_args["grad_clip_norm"] == 5.0
+        model_class = (
+            RetrievalCSLRModel
+            if config_path.name == "retrieval_cslr_split.yaml"
+            else FDXMPModel
+        )
+        model_parameters = set(
+            inspect.signature(model_class.__init__).parameters
+        )
         unknown_model_args = set(args.model_args).difference(model_parameters)
         assert not unknown_model_args, (
             config_path.name,
