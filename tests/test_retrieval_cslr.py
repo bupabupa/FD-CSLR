@@ -1,6 +1,7 @@
 import numpy as np
 import torch
 
+from modules.memory_decoder import CrossFrameMemoryDecoder
 from modules.retrieval_head import RetrievalHead
 from modules.tconv import TemporalConv
 from retrieval_network import TemporalTransformer
@@ -88,3 +89,31 @@ def test_temporal_conv_without_fixed_classifier_returns_no_logits():
     output = module(features, torch.tensor([12, 10]))
     assert output["conv_logits"] is None
     assert output["visual_feat"].shape == (10, 2, 8)
+
+
+def test_cross_frame_memory_decoder_uses_memory_and_masks_padding():
+    torch.manual_seed(17)
+    decoder = CrossFrameMemoryDecoder(
+        hidden_size=16,
+        num_memory_tokens=4,
+        num_layers=1,
+        nhead=4,
+        dropout=0.0,
+    )
+    with torch.no_grad():
+        decoder.output_projection.weight.normal_(0.0, 0.05)
+    features = torch.randn(7, 2, 16, requires_grad=True)
+    output = decoder(features, torch.tensor([7, 3]))
+    assert output["features"].shape == features.shape
+    assert output["memory"].shape == (2, 4, 16)
+    assert output["memory_attention"].shape == (2, 4, 7)
+    assert 0.0 < output["gate"].item() < 1.0
+    torch.testing.assert_close(
+        output["features"][3:, 1],
+        torch.zeros_like(output["features"][3:, 1]),
+    )
+    output["features"].sum().backward()
+    assert features.grad is not None
+    assert torch.isfinite(features.grad).all()
+    assert decoder.memory_queries.grad is not None
+    assert decoder.memory_queries.grad.abs().sum().item() > 0

@@ -29,6 +29,7 @@ STRICT_CONFIGS = {
     ROOT / "configs" / "fdxmp_pseudo_signer_split.yaml",
     ROOT / "configs" / "fdxmp_ta_rdb_split.yaml",
     ROOT / "configs" / "retrieval_cslr_split.yaml",
+    ROOT / "configs" / "retrieval_cslr_memdec_split.yaml",
 }
 CONFIGS = STRICT_CONFIGS | {ROOT / "configs" / "fdxmp_proto.yaml"}
 VAC_CTC_CONFIG = ROOT / "configs" / "vac_ctc_split.yaml"
@@ -80,7 +81,7 @@ def test_split_configs_match_parser():
         assert args.optimizer_args["grad_clip_norm"] == 5.0
         model_class = (
             RetrievalCSLRModel
-            if config_path.name == "retrieval_cslr_split.yaml"
+            if args.model.endswith(".RetrievalCSLRModel")
             else FDXMPModel
         )
         model_parameters = set(

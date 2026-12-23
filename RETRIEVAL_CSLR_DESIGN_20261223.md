@@ -14,6 +14,7 @@ video
   -> ResNet18 frame encoder
   -> TemporalConv
   -> Temporal Transformer
+  -> CrossFrameMemoryDecoder (optional)
   -> normalized frame queries
   -> visual prototype retrieval (multiple slots per gloss)
   -> lexical text-prototype retrieval
@@ -32,6 +33,12 @@ The blank class is represented by a learned scalar logit. The text gate is
 higher for lower-support classes using the training split prior, so rare
 glosses can lean on lexical evidence while common glosses rely more on visual
 evidence.
+
+`CrossFrameMemoryDecoder` adds a sequence-level memory bottleneck. Learned
+memory queries attend over all valid frames to form a compressed cross-frame
+memory; every frame then cross-attends to that memory through a gated residual
+decoder. Padding frames never contribute to memory retrieval, and the
+decoder's output is directly consumed by the retrieval head and CTC path.
 
 The visual memory is initialized from the text prototypes. This gives every
 gloss, including rare glosses, a meaningful starting point without training a
@@ -58,6 +65,7 @@ L = L_seq_ctc + L_conv_ctc
 
 ```text
 configs/retrieval_cslr_split.yaml
+configs/retrieval_cslr_memdec_split.yaml
 ```
 
 The model entry point is `retrieval_network.RetrievalCSLRModel` and the memory

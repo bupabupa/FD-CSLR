@@ -7,6 +7,7 @@ import torchvision.models as models
 
 import utils
 from modules import BiLSTMLayer, TemporalConv
+from modules.memory_decoder import CrossFrameMemoryDecoder
 from modules.prototype import collect_batch_posteriors
 from modules.retrieval_head import RetrievalHead
 
@@ -135,6 +136,12 @@ class RetrievalCSLRModel(nn.Module):
         temporal_layers=2,
         temporal_heads=8,
         temporal_dropout=0.1,
+        memory_decoder_enabled=False,
+        memory_tokens=16,
+        memory_layers=1,
+        memory_heads=8,
+        memory_dropout=0.1,
+        memory_gate_init=0.1,
     ):
         super().__init__()
         if gloss_dict is None:
@@ -156,6 +163,19 @@ class RetrievalCSLRModel(nn.Module):
             num_layers=int(temporal_layers),
             nhead=int(temporal_heads),
             dropout=float(temporal_dropout),
+        )
+        self.memory_decoder_enabled = bool(memory_decoder_enabled)
+        self.memory_decoder = (
+            CrossFrameMemoryDecoder(
+                hidden_size=int(hidden_size),
+                num_memory_tokens=int(memory_tokens),
+                num_layers=int(memory_layers),
+                nhead=int(memory_heads),
+                dropout=float(memory_dropout),
+                gate_init=float(memory_gate_init),
+            )
+            if self.memory_decoder_enabled
+            else None
         )
         self.retrieval_head = RetrievalHead(
             num_classes=self.num_classes,
@@ -276,7 +296,16 @@ class RetrievalCSLRModel(nn.Module):
         conv_retrieval = self.retrieval_head(visual_feat)
         conv_logits = conv_retrieval["logits"]
         sequence_features = self.temporal_model(visual_feat, feat_len)
-        sequence_retrieval = self.retrieval_head(sequence_features)
+        if self.memory_decoder is not None:
+            memory_output = self.memory_decoder(
+                sequence_features,
+                feat_len,
+            )
+            decoded_features = memory_output["features"]
+        else:
+            memory_output = None
+            decoded_features = sequence_features
+        sequence_retrieval = self.retrieval_head(decoded_features)
         sequence_logits = sequence_retrieval["logits"]
 
         retrieval_alignment_loss = sequence_logits.sum() * 0.0
@@ -318,6 +347,10 @@ class RetrievalCSLRModel(nn.Module):
             "framewise_features": framewise,
             "visual_features": visual_feat,
             "temporal_features": sequence_features,
+            "decoded_features": decoded_features,
+            "memory_gate": (
+                memory_output["gate"] if memory_output is not None else None
+            ),
             "feat_len": feat_len,
             "conv_logits": conv_logits,
             "sequence_logits": sequence_logits,
