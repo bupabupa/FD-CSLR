@@ -10,6 +10,7 @@ from modules import BiLSTMLayer, TemporalConv
 from modules.memory_decoder import CrossFrameMemoryDecoder
 from modules.prototype import collect_batch_posteriors
 from modules.retrieval_head import RetrievalHead
+from modules.r3d_encoder import R3DVideoEncoder
 
 
 class TemporalTransformer(nn.Module):
@@ -118,6 +119,7 @@ class RetrievalCSLRModel(nn.Module):
         hidden_size=1024,
         gloss_dict=None,
         loss_weights=None,
+        backbone="resnet18",
         pretrained=True,
         beam_width=10,
         num_processes=10,
@@ -142,6 +144,8 @@ class RetrievalCSLRModel(nn.Module):
         memory_heads=8,
         memory_dropout=0.1,
         memory_gate_init=0.1,
+        r3d_input_size=112,
+        r3d_preserve_temporal=True,
     ):
         super().__init__()
         if gloss_dict is None:
@@ -149,15 +153,31 @@ class RetrievalCSLRModel(nn.Module):
         self.num_classes = int(num_classes)
         self.supports_signer = False
         self.loss_weights = loss_weights or {}
-        self.conv2d = getattr(models, c2d_type)(pretrained=bool(pretrained))
-        self.conv2d.fc = nn.Identity()
-        self.conv1d = TemporalConv(
-            input_size=512,
-            hidden_size=int(hidden_size),
-            conv_type=int(conv_type),
-            use_bn=bool(use_bn),
-            num_classes=-1,
-        )
+        self.backbone_name = str(backbone).lower()
+        if self.backbone_name in {"r3d18", "r3d_18", "r3d"}:
+            self.conv2d = None
+            self.conv1d = None
+            self.video_encoder = R3DVideoEncoder(
+                hidden_size=int(hidden_size),
+                pretrained=bool(pretrained),
+                input_size=int(r3d_input_size),
+                preserve_temporal=bool(r3d_preserve_temporal),
+            )
+        elif self.backbone_name == "resnet18":
+            self.video_encoder = None
+            self.conv2d = getattr(models, c2d_type)(pretrained=bool(pretrained))
+            self.conv2d.fc = nn.Identity()
+            self.conv1d = TemporalConv(
+                input_size=512,
+                hidden_size=int(hidden_size),
+                conv_type=int(conv_type),
+                use_bn=bool(use_bn),
+                num_classes=-1,
+            )
+        else:
+            raise ValueError(
+                "backbone must be resnet18 or r3d18"
+            )
         self.temporal_model = TemporalTransformer(
             hidden_size=int(hidden_size),
             num_layers=int(temporal_layers),
@@ -282,17 +302,26 @@ class RetrievalCSLRModel(nn.Module):
         decode=True,
         signer_ids=None,
     ):
-        if len(x.shape) == 5:
+        if self.video_encoder is not None:
+            if x.ndim != 5:
+                raise ValueError("R3D backbone requires video input [B,T,C,H,W]")
+            encoder_output = self.video_encoder(x, len_x)
+            visual_feat = encoder_output["features"]
+            feat_len = encoder_output["feat_len"]
+            framewise = x
+        elif len(x.shape) == 5:
             batch, temp, channel, height, width = x.shape
             inputs = x.reshape(batch * temp, channel, height, width)
             framewise = self.masked_bn(inputs, len_x)
             framewise = framewise.reshape(batch, temp, -1).transpose(1, 2)
+            conv1d_outputs = self.conv1d(framewise, len_x)
+            visual_feat = conv1d_outputs["visual_feat"]
+            feat_len = conv1d_outputs["feat_len"]
         else:
             framewise = x
-
-        conv1d_outputs = self.conv1d(framewise, len_x)
-        visual_feat = conv1d_outputs["visual_feat"]
-        feat_len = conv1d_outputs["feat_len"]
+            conv1d_outputs = self.conv1d(framewise, len_x)
+            visual_feat = conv1d_outputs["visual_feat"]
+            feat_len = conv1d_outputs["feat_len"]
         conv_retrieval = self.retrieval_head(visual_feat)
         conv_logits = conv_retrieval["logits"]
         sequence_features = self.temporal_model(visual_feat, feat_len)

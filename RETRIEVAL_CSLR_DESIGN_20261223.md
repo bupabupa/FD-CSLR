@@ -11,7 +11,7 @@ visual prototype memory and a lexical text-prototype memory.
 
 ```text
 video
-  -> ResNet18 frame encoder
+  -> ResNet18 frame encoder OR R3D-18 video encoder
   -> TemporalConv
   -> Temporal Transformer
   -> CrossFrameMemoryDecoder (optional)
@@ -44,6 +44,11 @@ The visual memory is initialized from the text prototypes. This gives every
 gloss, including rare glosses, a meaningful starting point without training a
 fixed classifier.
 
+The R3D-18 option loads Kinetics-400 weights and preserves temporal resolution
+at a 4x reduction by keeping the final 3D stage's temporal stride at one.
+This gives the sequence model more frames for short/low-resource glosses while
+still benefiting from pretrained spatio-temporal features.
+
 ## Objective
 
 ```text
@@ -66,6 +71,7 @@ L = L_seq_ctc + L_conv_ctc
 ```text
 configs/retrieval_cslr_split.yaml
 configs/retrieval_cslr_memdec_split.yaml
+configs/retrieval_r3d_memdec_split.yaml
 ```
 
 The model entry point is `retrieval_network.RetrievalCSLRModel` and the memory

@@ -30,6 +30,7 @@ STRICT_CONFIGS = {
     ROOT / "configs" / "fdxmp_ta_rdb_split.yaml",
     ROOT / "configs" / "retrieval_cslr_split.yaml",
     ROOT / "configs" / "retrieval_cslr_memdec_split.yaml",
+    ROOT / "configs" / "retrieval_r3d_memdec_split.yaml",
 }
 CONFIGS = STRICT_CONFIGS | {ROOT / "configs" / "fdxmp_proto.yaml"}
 VAC_CTC_CONFIG = ROOT / "configs" / "vac_ctc_split.yaml"
